@@ -7,6 +7,17 @@
 (define-constant ERR_LOAN_OVERDUE (err u105))
 (define-constant ERR_INSUFFICIENT_COLLATERAL (err u106))
 
+(define-constant ERR_RATE_CALCULATION_FAILED (err u107))
+
+(define-constant BASE_RATE u300)
+(define-constant RATE_TIER_1_THRESHOLD u30)
+(define-constant RATE_TIER_2_THRESHOLD u60)
+(define-constant RATE_TIER_3_THRESHOLD u80)
+(define-constant RATE_TIER_1_MULTIPLIER u100)
+(define-constant RATE_TIER_2_MULTIPLIER u150)
+(define-constant RATE_TIER_3_MULTIPLIER u200)
+(define-constant RATE_TIER_4_MULTIPLIER u300)
+
 (define-data-var loan-id-nonce uint u0)
 (define-data-var inventory-id-nonce uint u0)
 (define-data-var total-pool-value uint u0)
@@ -214,4 +225,83 @@
         available-collateral: (get-available-collateral),
         utilization-ratio: (if (> (var-get total-pool-value) u0) (/ (* (var-get total-loans-outstanding) u100) (var-get total-pool-value)) u0)
     }
+)
+
+
+(define-private (calculate-dynamic-interest-rate)
+    (let (
+        (pool-value (var-get total-pool-value))
+        (outstanding-loans (var-get total-loans-outstanding))
+        (utilization-ratio (if (> pool-value u0) 
+            (/ (* outstanding-loans u100) pool-value) 
+            u0
+        ))
+        (rate-multiplier (if (<= utilization-ratio RATE_TIER_1_THRESHOLD)
+            RATE_TIER_1_MULTIPLIER
+            (if (<= utilization-ratio RATE_TIER_2_THRESHOLD)
+                RATE_TIER_2_MULTIPLIER
+                (if (<= utilization-ratio RATE_TIER_3_THRESHOLD)
+                    RATE_TIER_3_MULTIPLIER
+                    RATE_TIER_4_MULTIPLIER
+                )
+            )
+        ))
+    )
+        (/ (* BASE_RATE rate-multiplier) u100)
+    )
+)
+
+(define-public (request-loan-dynamic (amount uint) (term-blocks uint))
+    (let (
+        (borrower tx-sender)
+        (loan-id (+ (var-get loan-id-nonce) u1))
+        (required-collateral (* amount u150))
+        (available-collateral (get-available-collateral))
+        (dynamic-rate (calculate-dynamic-interest-rate))
+    )
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (>= available-collateral required-collateral) ERR_INSUFFICIENT_COLLATERAL)
+        (asserts! (<= (+ (var-get total-loans-outstanding) amount) (/ (var-get total-pool-value) u2)) ERR_INSUFFICIENT_FUNDS)
+        (map-set loans loan-id {
+            borrower: borrower,
+            amount: amount,
+            collateral-value: required-collateral,
+            interest-rate: dynamic-rate,
+            term-blocks: term-blocks,
+            issued-at: stacks-block-height,
+            repaid: u0,
+            status: "active"
+        })
+        (var-set loan-id-nonce loan-id)
+        (var-set total-loans-outstanding (+ (var-get total-loans-outstanding) amount))
+        (ok {loan-id: loan-id, applied-rate: dynamic-rate})
+    )
+)
+
+(define-read-only (preview-loan-rate (amount uint))
+    (let (
+        (current-pool-value (var-get total-pool-value))
+        (current-outstanding (var-get total-loans-outstanding))
+        (projected-outstanding (+ current-outstanding amount))
+        (projected-utilization (if (> current-pool-value u0)
+            (/ (* projected-outstanding u100) current-pool-value)
+            u0
+        ))
+        (rate-multiplier (if (<= projected-utilization RATE_TIER_1_THRESHOLD)
+            RATE_TIER_1_MULTIPLIER
+            (if (<= projected-utilization RATE_TIER_2_THRESHOLD)
+                RATE_TIER_2_MULTIPLIER
+                (if (<= projected-utilization RATE_TIER_3_THRESHOLD)
+                    RATE_TIER_3_MULTIPLIER
+                    RATE_TIER_4_MULTIPLIER
+                )
+            )
+        ))
+    )
+        (ok {
+            projected-rate: (/ (* BASE_RATE rate-multiplier) u100),
+            projected-utilization: projected-utilization,
+            current-utilization: (if (> current-pool-value u0) (/ (* current-outstanding u100) current-pool-value) u0)
+        })
+    )
 )

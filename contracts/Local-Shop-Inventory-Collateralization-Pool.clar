@@ -18,6 +18,15 @@
 (define-constant RATE_TIER_3_MULTIPLIER u200)
 (define-constant RATE_TIER_4_MULTIPLIER u300)
 
+(define-constant EARLY_REPAY_TIER_1_THRESHOLD u10)
+(define-constant EARLY_REPAY_TIER_2_THRESHOLD u25)
+(define-constant EARLY_REPAY_TIER_3_THRESHOLD u50)
+(define-constant EARLY_REPAY_TIER_4_THRESHOLD u75)
+(define-constant EARLY_REPAY_TIER_1_DISCOUNT u40)
+(define-constant EARLY_REPAY_TIER_2_DISCOUNT u25)
+(define-constant EARLY_REPAY_TIER_3_DISCOUNT u15)
+(define-constant EARLY_REPAY_TIER_4_DISCOUNT u10)
+
 (define-data-var loan-id-nonce uint u0)
 (define-data-var inventory-id-nonce uint u0)
 (define-data-var total-pool-value uint u0)
@@ -303,5 +312,86 @@
             projected-utilization: projected-utilization,
             current-utilization: (if (> current-pool-value u0) (/ (* current-outstanding u100) current-pool-value) u0)
         })
+    )
+)
+
+
+(define-read-only (calculate-early-repayment-discount (loan-id uint))
+    (match (map-get? loans loan-id)
+        loan-data
+            (let (
+                (blocks-elapsed (- stacks-block-height (get issued-at loan-data)))
+                (total-term (get term-blocks loan-data))
+                (percentage-elapsed (if (> total-term u0) (/ (* blocks-elapsed u100) total-term) u100))
+            )
+                (if (<= percentage-elapsed EARLY_REPAY_TIER_1_THRESHOLD)
+                    (ok EARLY_REPAY_TIER_1_DISCOUNT)
+                    (if (<= percentage-elapsed EARLY_REPAY_TIER_2_THRESHOLD)
+                        (ok EARLY_REPAY_TIER_2_DISCOUNT)
+                        (if (<= percentage-elapsed EARLY_REPAY_TIER_3_THRESHOLD)
+                            (ok EARLY_REPAY_TIER_3_DISCOUNT)
+                            (if (<= percentage-elapsed EARLY_REPAY_TIER_4_THRESHOLD)
+                                (ok EARLY_REPAY_TIER_4_DISCOUNT)
+                                (ok u0)
+                            )
+                        )
+                    )
+                )
+            )
+        ERR_LOAN_NOT_FOUND
+    )
+)
+
+(define-public (repay-loan-with-discount (loan-id uint) (amount uint))
+    (let ((borrower tx-sender))
+        (match (map-get? loans loan-id)
+            loan-data (begin
+                (asserts! (is-eq (get borrower loan-data) borrower) ERR_UNAUTHORIZED)
+                (asserts! (is-eq (get status loan-data) "active") ERR_LOAN_NOT_FOUND)
+                (let (
+                    (principal-amount (get amount loan-data))
+                    (base-interest (/ (* principal-amount (get interest-rate loan-data)) u10000))
+                    (discount-percent (unwrap! (calculate-early-repayment-discount loan-id) ERR_RATE_CALCULATION_FAILED))
+                    (discount-amount (/ (* base-interest discount-percent) u100))
+                    (discounted-interest (- base-interest discount-amount))
+                    (total-owed (+ principal-amount discounted-interest))
+                    (new-repaid (+ (get repaid loan-data) amount))
+                    (new-status (if (>= new-repaid total-owed) "repaid" "active"))
+                )
+                    (map-set loans loan-id (merge loan-data {
+                        repaid: new-repaid,
+                        status: new-status
+                    }))
+                    (if (is-eq new-status "repaid")
+                        (var-set total-loans-outstanding (- (var-get total-loans-outstanding) principal-amount))
+                        true
+                    )
+                    (ok {repaid-amount: new-repaid, discount-applied: discount-amount, savings-percent: discount-percent})
+                )
+            )
+            ERR_LOAN_NOT_FOUND
+        )
+    )
+)
+
+(define-read-only (preview-early-repayment-savings (loan-id uint))
+    (match (map-get? loans loan-id)
+        loan-data
+            (let (
+                (principal-amount (get amount loan-data))
+                (base-interest (/ (* principal-amount (get interest-rate loan-data)) u10000))
+                (discount-percent (unwrap! (calculate-early-repayment-discount loan-id) ERR_RATE_CALCULATION_FAILED))
+                (discount-amount (/ (* base-interest discount-percent) u100))
+                (final-interest (- base-interest discount-amount))
+            )
+                (ok {
+                    base-interest: base-interest,
+                    discount-percent: discount-percent,
+                    discount-amount: discount-amount,
+                    final-interest: final-interest,
+                    total-owed: (+ principal-amount final-interest)
+                })
+            )
+        ERR_LOAN_NOT_FOUND
     )
 )
